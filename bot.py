@@ -15,7 +15,6 @@ class ConflictFiltresi(logging.Filter):
         mesaj = record.getMessage()
         hata_detayi = str(record.exc_info[1]) if record.exc_info else ""
         
-        # 'Query is too old' hatasını da susturucu listesine ekledik
         if ("terminated by other getUpdates" in mesaj or 
             "Conflict" in hata_detayi or 
             "No error handlers" in mesaj or
@@ -24,7 +23,6 @@ class ConflictFiltresi(logging.Filter):
             return False
         return True
 
-# Susturucuyu sadece Telegram'a değil, sistemin en kök (Root) loglayıcısına takıyoruz
 logging.getLogger().addFilter(ConflictFiltresi())
 logging.getLogger("telegram.ext.Updater").addFilter(ConflictFiltresi())
 logging.getLogger("telegram.ext._updater").addFilter(ConflictFiltresi())
@@ -239,11 +237,8 @@ print("🤖 Akıllı Asistan (MongoDB Destekli) Başlatılıyor...", flush=True)
 try:
     client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
     
-    # KULLANICI HAFIZASI İÇİN (Geçmişteki tüm abonelerin tutulduğu db)
     db_kullanici = client["VatandaslikBot"]
     koleksiyon_hafiza = db_kullanici["Hafiza"]
-    
-    # ANC VERİLERİ İÇİN (Yeni aktardığımız db)
     db_anc = client["anc_veritabani"]
     
     client.admin.command('ping')
@@ -294,6 +289,12 @@ def sutun_degeri_al(row_dict, olasi_isimler, haric_kelimeler=None):
                 if val.lower() not in ['nan', 'none']: return val
     return ""
 
+def dosya_anahtari_normalize(ham_deger):
+    """'1234 / RD / 2023' gibi metinleri standart '1234/2023' anahtarına çevirir."""
+    temiz = str(ham_deger).replace(" ", "").upper()
+    temiz = re.sub(r'/RD/', '/', temiz)
+    return temiz
+
 # ==========================================
 # ⚡ HIZLI PANO ÖNBELLEĞİ (RAM CACHE)
 # ==========================================
@@ -323,24 +324,32 @@ def dosya_tarih_ve_no_skoru(dosya_adi):
 
     return (yil, ordin_no)
 
+def stadiu_en_guncel_tarihi_al():
+    """stadiu_dosar koleksiyonundaki Kaynak Belge isimlerinden en güncel tarihi döndürür."""
+    d_tarih = "Bilinmiyor"
+    try:
+        kaynaklar_stadiu = db_anc.stadiu_dosar.distinct("Kaynak Belge")
+        valid_dates = []
+        for k in kaynaklar_stadiu:
+            match = re.search(r'(\d{2}[\.\-\_]\d{2}[\.\-\_]\d{4})', str(k))
+            if match:
+                try:
+                    dt_str = match.group(1).replace('_', '.').replace('-', '.')
+                    valid_dates.append(datetime.datetime.strptime(dt_str, '%d.%m.%Y'))
+                except:
+                    pass
+        if valid_dates:
+            d_tarih = max(valid_dates).strftime('%d.%m.%Y')
+    except Exception:
+        pass
+    return d_tarih
+
 def pano_istatistiklerini_getir(zorla_guncelle=False):
     suan = time.time()
     if not zorla_guncelle and (suan - PANO_CACHE["son_guncelleme"] < 120) and PANO_CACHE["tarih"] != "Bilinmiyor":
         return PANO_CACHE["tarih"], PANO_CACHE["m10_liste"], PANO_CACHE["m11_liste"]
 
-    d_tarih = "Bilinmiyor"
-    kaynaklar_stadiu = db_anc.stadiu_dosar.distinct("Kaynak Belge")
-    valid_dates = []
-    for k in kaynaklar_stadiu:
-        match = re.search(r'(\d{2}[\.\-\_]\d{2}[\.\-\_]\d{4})', str(k))
-        if match:
-            try:
-                dt_str = match.group(1).replace('_', '.').replace('-', '.')
-                valid_dates.append(datetime.datetime.strptime(dt_str, '%d.%m.%Y'))
-            except:
-                pass
-    if valid_dates:
-        d_tarih = max(valid_dates).strftime('%d.%m.%Y')
+    d_tarih = stadiu_en_guncel_tarihi_al()
 
     def son_belgeleri_ayikla(koleksiyon_adi):
         try:
@@ -414,7 +423,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         takip_metni = f"\n━━━━━━━━━━━━━━━━━━\n{dil_paketi.get('takip_baslik', '🔔')}\n\n{dosyalar_alt_alta}\n"
         klavye_satirlari.append([InlineKeyboardButton(dil_paketi["buton_birak"], callback_data="menu_birak")])
 
-    # /start ekranına Paylaş butonu entegrasyonu
     share_btn = paylasim_butonu_uret(context.bot.username, kullanici_dili)
     klavye_satirlari.append([share_btn])
     reply_markup = InlineKeyboardMarkup(klavye_satirlari)
@@ -563,12 +571,10 @@ async def mesaj_isleyici(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buton_ekle = not zaten_takipte
         yanit += dil_paketi["henuz_yok"] + ("\n━━━━━━━━━━━━━━━━━━\n" + dil_paketi["takipte"] if zaten_takipte else "")
 
-    # Manuel sorgulama sonuç ekranı için buton klavyesi
     klavye = []
     if buton_ekle:
         klavye.append([InlineKeyboardButton(dil_paketi["buton_takip"], callback_data=f"kvkk_{ana_no}_{ana_yil}")])
     
-    # Her sorgu sonucunun altına Paylaş butonu eklenir
     share_btn = paylasim_butonu_uret(context.bot.username, kullanici_dili)
     klavye.append([share_btn])
     
@@ -599,7 +605,7 @@ async def buton_tiklama(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await query.edit_message_text(text=DIL_SOZLUGU[secilen_dil]["secildi"], parse_mode='HTML')
         except Exception:
-            pass  # Kullanıcı aynı butona çift tıklarsa hatayı yut ve logları kirletme
+            pass
         return
 
     if query.data.startswith("kvkk_"):
@@ -745,7 +751,7 @@ async def duyuru_gonder(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 # ==========================================
-# 🚀 ARKA PLAN KONTROL MERKEZİ (SİNYAL ODAKLI)
+# 🚀 ARKA PLAN KONTROL MERKEZİ (SİNYAL + STADIU DOSAR TARİH KONTROLLÜ)
 # ==========================================
 async def veritabanini_kontrol_et(context: ContextTypes.DEFAULT_TYPE):
     try:
@@ -756,26 +762,35 @@ async def veritabanini_kontrol_et(context: ContextTypes.DEFAULT_TYPE):
         eski_durum = bulut.get("son_durum", {})
         ilk_calistirma = not bool(eski_durum) or not bool(eski_durum.get("dosya_tarih"))
         
-        # 1. PC'den gelen tetikleme bayrağına (sinyale) bak
+        # 1. PC'den gelen karar tetikleme sinyali VE Stadiu Dosar tarihini kontrol et
         sinyal = db_anc["sistem_sinyalleri"].find_one({"_id": "yeni_karar_tetikleyici"})
+        son_islenen_zaman = eski_durum.get("son_sinyal_zamani", 0)
+        gelen_sinyal_zamani = sinyal.get("son_guncelleme", 0) if sinyal else 0
+        yeni_sinyal_var = gelen_sinyal_zamani > son_islenen_zaman
+
+        guncel_stadiu_tarih = stadiu_en_guncel_tarihi_al()
+        eski_dosya_tarih = eski_durum.get("dosya_tarih", "")
+        dosya_tarih_degisti = (
+            bool(eski_dosya_tarih)
+            and (guncel_stadiu_tarih != eski_dosya_tarih)
+            and (guncel_stadiu_tarih not in ["Bilinmiyor", "Veri Yok"])
+        )
         
-        # Eğer ilk çalıştırmaysa veya PC'den yeni bir sinyal geldiyse çalıştır
+        # İlk çalıştırma değilse ve ne yeni karar sinyali ne de Stadiu Dosar tarih değişikliği varsa bekle
         if not ilk_calistirma:
-            if not sinyal:
+            if not yeni_sinyal_var and not dosya_tarih_degisti:
                 return
-            son_islenen_zaman = eski_durum.get("son_sinyal_zamani", 0)
-            gelen_sinyal_zamani = sinyal.get("son_guncelleme", 0)
-            if gelen_sinyal_zamani <= son_islenen_zaman:
-                return
-            sinyal_turu = sinyal.get("tur", "bilinmiyor")
-            print(f"⚡ PC'den yeni sinyal algılandı! Tür: {sinyal_turu} (Zaman: {gelen_sinyal_zamani})", flush=True)
+            if yeni_sinyal_var:
+                sinyal_turu = sinyal.get("tur", "bilinmiyor")
+                print(f"⚡ PC'den yeni sinyal algılandı! Tür: {sinyal_turu} (Zaman: {gelen_sinyal_zamani})", flush=True)
+            if dosya_tarih_degisti:
+                print(f"📅 Yeni Stadiu Dosar tarihi algılandı! ({eski_dosya_tarih} -> {guncel_stadiu_tarih})", flush=True)
         else:
-            gelen_sinyal_zamani = sinyal.get("son_guncelleme", time.time()) if sinyal else time.time()
+            gelen_sinyal_zamani = gelen_sinyal_zamani or time.time()
             print("🚀 Bot ilk kez başlatılıyor, mevcut veritabanı referans olarak kaydediliyor...", flush=True)
 
         # 2. Yeni Verileri ve Değişiklikleri Çek
         d_tarih, yeni_m10, yeni_m11 = pano_istatistiklerini_getir(zorla_guncelle=True)
-        eski_dosya_tarih = eski_durum.get("dosya_tarih", "")
         dosya_tarih_degisti = bool(eski_dosya_tarih) and (d_tarih != eski_dosya_tarih) and (d_tarih not in ["Bilinmiyor", "Veri Yok"])
 
         tum_yeni_m10 = db_anc.kararlar_m10.distinct("Kaynak Belge") if db_anc.kararlar_m10.count_documents({}) > 0 else []
@@ -793,7 +808,7 @@ async def veritabanini_kontrol_et(context: ContextTypes.DEFAULT_TYPE):
             "m10_belgeler": tum_yeni_m10,
             "m11_belgeler": tum_yeni_m11,
             "ozel_bildirimler": eski_durum.get("ozel_bildirimler", []),
-            "son_sinyal_zamani": gelen_sinyal_zamani
+            "son_sinyal_zamani": max(son_islenen_zaman, gelen_sinyal_zamani)
         }
         set_bulut_verisi(bulut['bekleyenler'], yeni_durum, bulut['kullanici_dilleri'])
 
@@ -815,7 +830,7 @@ async def veritabanini_kontrol_et(context: ContextTypes.DEFAULT_TYPE):
             print("✅ İlk çalıştırma referans verisi hafızaya alındı, kullanıcılara bildirim gönderilmedi.", flush=True)
 
     except Exception as e:
-        print(f"⚠️ Sinyal kontrol hatası: {e}", flush=True)
+        print(f"⚠️ Sinyal/Stadiu kontrol hatası: {e}", flush=True)
 
 async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_tarih_degisti, dosya_tarih, yeni_durum, diller):
     async def guvenli_mesaj_gonder(g_chat_id, g_text, g_klavye=None):
@@ -831,12 +846,23 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
     ozel_bildirim_gecmisi = yeni_durum.get("ozel_bildirimler", [])
     toplu_mesajlar, kalan_bekleyenler, admin_onay_listesi = {}, [], []
     
-    # 1. Bekleyen dosya numaralarının tam eşleşme varyasyonlarını oluştur (Yavaş olan Regex İptal Edildi, Çok Hızlı Metin Araması Yapılacak!)
+    # 1. Bekleyen dosya numaralarının tam eşleşme varyasyonlarını oluştur (/RD/ formatı dahil)
     bekleyen_dosya_nolar = [kisi['dosya_no'] for kisi in bekleyenler if not kisi.get('onaylandi', False)]
     arama_varyasyonlari = []
     for d in bekleyen_dosya_nolar:
-        no, yil = d.split('/')
-        arama_varyasyonlari.extend([f"{no}/{yil}", f"{no} /{yil}", f"{no}/ {yil}", f"{no} / {yil}", f"{no}/{yil} "])
+        if '/' not in d:
+            continue
+        parcalar = d.split('/')
+        no, yil = parcalar[0].strip(), parcalar[-1].strip()
+        arama_varyasyonlari.extend([
+            f"{no}/{yil}",
+            f"{no} /{yil}",
+            f"{no}/ {yil}",
+            f"{no} / {yil}",
+            f"{no}/{yil} ",
+            f"{no}/RD/{yil}",
+            f"{no}/rd/{yil}"
+        ])
 
     # 2. TÜM SORGULARI TEK SEFERDE INDEX KULLANARAK ÇEK (Süper Hızlı Bulk Query)
     bulunan_m10, bulunan_m11, bulunan_stadiu, bulunan_eski, bulunan_ozel = {}, {}, {}, {}, {}
@@ -849,7 +875,7 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
                 c10 = next((c for c in sm10.keys() if 'dosya' in str(c).lower() or 'nr' in str(c).lower()), None)
                 if c10:
                     for r in db_anc.kararlar_m10.find({c10: {"$in": arama_varyasyonlari}}):
-                        bulunan_m10[str(r[c10]).replace(" ", "")] = r
+                        bulunan_m10[dosya_anahtari_normalize(r[c10])] = r
                         
         # SADECE Madde 11 listesine yeni bir karar eklendiyse bu tabloyu tara!
         if eklenen_m11:
@@ -858,15 +884,15 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
                 c11 = next((c for c in sm11.keys() if 'dosya' in str(c).lower() or 'nr' in str(c).lower()), None)
                 if c11:
                     for r in db_anc.kararlar_m11.find({c11: {"$in": arama_varyasyonlari}}):
-                        bulunan_m11[str(r[c11]).replace(" ", "")] = r
+                        bulunan_m11[dosya_anahtari_normalize(r[c11])] = r
 
-        # Stadiu Dosar Taraması (Buradan aşağısı eski haliyle aynı kalıyor)
+        # Stadiu Dosar Taraması
         ssd = db_anc.stadiu_dosar.find_one()
         if ssd:
             csd = next((c for c in ssd.keys() if 'dosya' in str(c).lower() or 'nr' in str(c).lower()), list(ssd.keys())[0])
             if csd:
                 for r in db_anc.stadiu_dosar.find({csd: {"$in": arama_varyasyonlari}}):
-                    bulunan_stadiu[str(r[csd]).replace(" ", "")] = r
+                    bulunan_stadiu[dosya_anahtari_normalize(r[csd])] = r
 
         # Eski Stadiu Dosar Taraması (Termen değişikliği tespiti için)
         if db_anc.stadiu_dosar_eski.count_documents({}) > 0:
@@ -875,7 +901,7 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
                 cse = next((c for c in sse.keys() if 'dosya' in str(c).lower() or 'nr' in str(c).lower()), list(sse.keys())[0])
                 if cse:
                     for r in db_anc.stadiu_dosar_eski.find({cse: {"$in": arama_varyasyonlari}}):
-                        bulunan_eski[str(r[cse]).replace(" ", "")] = r
+                        bulunan_eski[dosya_anahtari_normalize(r[cse])] = r
 
         # Özel Durum (40 Gün) Taraması
         soz = db_anc.ozel_durumlar.find_one()
@@ -883,14 +909,14 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
             coz = next((c for c in soz.keys() if 'dosya' in str(c).lower() or 'nr' in str(c).lower()), None)
             if coz:
                 for r in db_anc.ozel_durumlar.find({coz: {"$in": arama_varyasyonlari}}):
-                    bulunan_ozel[str(r[coz]).replace(" ", "")] = r
+                    bulunan_ozel[dosya_anahtari_normalize(r[coz])] = r
 
-    # 3. VERİLERİ KULLANICILARA DAĞIT (Veritabanına bir daha soru sormaz, Python RAM'indeki sözlükten 0.01 sn'de bulur!)
+    # 3. VERİLERİ KULLANICILARA DAĞIT
     for kisi in bekleyenler:
         chat_id, dosya_tam = kisi['chat_id'], kisi['dosya_no']
         k_dili = diller.get(chat_id, "tr")
         dil_pak = DIL_SOZLUGU.get(k_dili, DIL_SOZLUGU["tr"])
-        dosya_key = dosya_tam.replace(" ", "")
+        dosya_key = dosya_anahtari_normalize(dosya_tam)
         
         if chat_id not in toplu_mesajlar: 
             toplu_mesajlar[chat_id] = {"bulunamayanlar": [], "termen_degisenler": [], "stadiu_guncellendi": False, "eklenen_pdfler": set(), "dil": k_dili}
@@ -932,8 +958,6 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
         else:
             user_row = bulunan_stadiu.get(dosya_key)
             
-            # --- YENİ EKLENEN/DÜZELTİLEN MANTIK BAŞLANGICI ---
-            # Stadiu tablosunda dosya format uyumsuzluğundan bulunamasa bile maddeyi tespit et
             if user_row:
                 kaynak_dosya_metni = sutun_degeri_al(user_row, ['Kaynak Belge', 'Kaynak'], haric_kelimeler=['dosya no'])
                 is_m10 = bool(re.search(r'art[- ]?10', kaynak_dosya_metni, re.IGNORECASE))
@@ -943,10 +967,9 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
             is_m11 = not is_m10
             ilgili_ordin_eklendi_mi = (is_m10 and eklenen_m10) or (is_m11 and eklenen_m11)
 
-            if ilgili_ordin_eklendi_mi or (dosya_tarih_degisti and user_row):
+            if ilgili_ordin_eklendi_mi or dosya_tarih_degisti:
                 termen_degisti_mi, eski_termen_str, yeni_termen_str = False, "", ""
                 
-                # Termen değişikliği sadece stadiu'da (user_row) varsa kontrol edilebilir
                 if dosya_tarih_degisti and user_row:
                     y_sol = sutun_degeri_al(user_row, ['SOLUTIE', 'Solutie', 'Kurum Notu'])
                     y_ter = sutun_degeri_al(user_row, ['TERMEN', 'Termen'])
@@ -1115,20 +1138,18 @@ async def gunluk_otomatik_rapor(context: ContextTypes.DEFAULT_TYPE):
 if __name__ == '__main__':
     app = Application.builder().token(BOT_TOKEN).build()
     
-    # --- YENİ EKLENEN HATA YAKALAYICI ---
     async def sessiz_hata_yakalayici(update: object, context: ContextTypes.DEFAULT_TYPE):
         import telegram
         hata_mesaji = str(context.error)
         
         if isinstance(context.error, telegram.error.Conflict):
-            pass  # Çakışma hatalarını tamamen yut
+            pass
         elif "Query is too old" in hata_mesaji or "query id is invalid" in hata_mesaji:
-            pass  # Buton zaman aşımı (eski butona tıklama) hatalarını yut
+            pass
         else:
             logging.error(f"Kritik Hata: {context.error}")
     
     app.add_error_handler(sessiz_hata_yakalayici)
-    # ------------------------------------
     
     async def post_init(application: Application):
         async def baslangic_taramasi(context: ContextTypes.DEFAULT_TYPE):
@@ -1147,4 +1168,4 @@ if __name__ == '__main__':
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, mesaj_isleyici))
     app.add_handler(CallbackQueryHandler(buton_tiklama))
     print("🚀 SİSTEM AKTİF: Bot başarıyla ayağa kalktı ve güncellemeleri bekliyor! (Render Deploy Başarılı)", flush=True)
-    app.run_polling(drop_pending_updates=True)   
+    app.run_polling(drop_pending_updates=True)
