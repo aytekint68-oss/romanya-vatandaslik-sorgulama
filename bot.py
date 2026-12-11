@@ -350,6 +350,14 @@ def pano_istatistiklerini_getir(zorla_guncelle=False):
         return PANO_CACHE["tarih"], PANO_CACHE["m10_liste"], PANO_CACHE["m11_liste"]
 
     d_tarih = stadiu_en_guncel_tarihi_al()
+    if d_tarih in ["Bilinmiyor", "Veri Yok"]:
+        try:
+            sinyal = db_anc["sistem_sinyalleri"].find_one({"_id": "yeni_karar_tetikleyici"})
+            if sinyal and sinyal.get("tur") == "stadiu_guncelleme" and sinyal.get("son_guncelleme"):
+                tsi = datetime.timezone(datetime.timedelta(hours=3))
+                d_tarih = datetime.datetime.fromtimestamp(sinyal["son_guncelleme"], tz=tsi).strftime('%d.%m.%Y')
+        except Exception:
+            pass
 
     def son_belgeleri_ayikla(koleksiyon_adi):
         try:
@@ -762,36 +770,41 @@ async def veritabanini_kontrol_et(context: ContextTypes.DEFAULT_TYPE):
         eski_durum = bulut.get("son_durum", {})
         ilk_calistirma = not bool(eski_durum) or not bool(eski_durum.get("dosya_tarih"))
         
-        # 1. PC'den gelen karar tetikleme sinyali VE Stadiu Dosar tarihini kontrol et
         sinyal = db_anc["sistem_sinyalleri"].find_one({"_id": "yeni_karar_tetikleyici"})
         son_islenen_zaman = eski_durum.get("son_sinyal_zamani", 0)
+        son_islenen_stadiu_zaman = eski_durum.get("son_stadiu_sinyal_zamani", 0)
+
         gelen_sinyal_zamani = sinyal.get("son_guncelleme", 0) if sinyal else 0
-        yeni_sinyal_var = gelen_sinyal_zamani > son_islenen_zaman
+        sinyal_turu = sinyal.get("tur", "bilinmiyor") if sinyal else "bilinmiyor"
+
+        stadiu_sinyali_yeni = (sinyal_turu == "stadiu_guncelleme") and (gelen_sinyal_zamani > son_islenen_stadiu_zaman)
+        karar_sinyali_yeni = (sinyal_turu != "stadiu_guncelleme") and (gelen_sinyal_zamani > son_islenen_zaman)
 
         guncel_stadiu_tarih = stadiu_en_guncel_tarihi_al()
         eski_dosya_tarih = eski_durum.get("dosya_tarih", "")
-        dosya_tarih_degisti = (
+        tarih_metni_degisti = (
             bool(eski_dosya_tarih)
             and (guncel_stadiu_tarih != eski_dosya_tarih)
             and (guncel_stadiu_tarih not in ["Bilinmiyor", "Veri Yok"])
         )
+        stadiu_guncellendi_mi = stadiu_sinyali_yeni or tarih_metni_degisti
         
-        # İlk çalıştırma değilse ve ne yeni karar sinyali ne de Stadiu Dosar tarih değişikliği varsa bekle
         if not ilk_calistirma:
-            if not yeni_sinyal_var and not dosya_tarih_degisti:
+            if not karar_sinyali_yeni and not stadiu_guncellendi_mi:
                 return
-            if yeni_sinyal_var:
-                sinyal_turu = sinyal.get("tur", "bilinmiyor")
-                print(f"⚡ PC'den yeni sinyal algılandı! Tür: {sinyal_turu} (Zaman: {gelen_sinyal_zamani})", flush=True)
-            if dosya_tarih_degisti:
-                print(f"📅 Yeni Stadiu Dosar tarihi algılandı! ({eski_dosya_tarih} -> {guncel_stadiu_tarih})", flush=True)
+            if karar_sinyali_yeni:
+                print(f"⚡ Yeni karar sinyali algılandı! Tür: {sinyal_turu} (Zaman: {gelen_sinyal_zamani})", flush=True)
+            if stadiu_guncellendi_mi:
+                print(f"📅 Yeni Stadiu Dosar güncellemesi algılandı! (Sinyal: {stadiu_sinyali_yeni}, Tarih: {eski_dosya_tarih} -> {guncel_stadiu_tarih})", flush=True)
         else:
             gelen_sinyal_zamani = gelen_sinyal_zamani or time.time()
             print("🚀 Bot ilk kez başlatılıyor, mevcut veritabanı referans olarak kaydediliyor...", flush=True)
 
-        # 2. Yeni Verileri ve Değişiklikleri Çek
         d_tarih, yeni_m10, yeni_m11 = pano_istatistiklerini_getir(zorla_guncelle=True)
-        dosya_tarih_degisti = bool(eski_dosya_tarih) and (d_tarih != eski_dosya_tarih) and (d_tarih not in ["Bilinmiyor", "Veri Yok"])
+        if d_tarih in ["Bilinmiyor", "Veri Yok"]:
+            tsi = datetime.timezone(datetime.timedelta(hours=3))
+            ref_ts = gelen_sinyal_zamani if gelen_sinyal_zamani else time.time()
+            d_tarih = datetime.datetime.fromtimestamp(ref_ts, tz=tsi).strftime('%d.%m.%Y')
 
         tum_yeni_m10 = db_anc.kararlar_m10.distinct("Kaynak Belge") if db_anc.kararlar_m10.count_documents({}) > 0 else []
         tum_yeni_m11 = db_anc.kararlar_m11.distinct("Kaynak Belge") if db_anc.kararlar_m11.count_documents({}) > 0 else []
@@ -799,20 +812,21 @@ async def veritabanini_kontrol_et(context: ContextTypes.DEFAULT_TYPE):
         eski_m10 = eski_durum.get("m10_belgeler", [])
         eski_m11 = eski_durum.get("m11_belgeler", [])
 
-        eklenen_m10 = list(set(tum_yeni_m10) - set(eski_m10)) if eski_m10 else []
-        eklenen_m11 = list(set(tum_yeni_m11) - set(eski_m11)) if eski_m11 else []
+        eklenen_m10 = list(set(tum_yeni_m10) - set(eski_m10)) if (eski_m10 and karar_sinyali_yeni) else []
+        eklenen_m11 = list(set(tum_yeni_m11) - set(eski_m11)) if (eski_m11 and karar_sinyali_yeni) else []
 
-        # 3. Yeni Durumu ve Sinyal Zamanını Kaydet
+        yeni_stadiu_zaman = max(son_islenen_stadiu_zaman, gelen_sinyal_zamani) if (stadiu_sinyali_yeni or ilk_calistirma) else son_islenen_stadiu_zaman
+
         yeni_durum = {
             "dosya_tarih": d_tarih,
             "m10_belgeler": tum_yeni_m10,
             "m11_belgeler": tum_yeni_m11,
             "ozel_bildirimler": eski_durum.get("ozel_bildirimler", []),
-            "son_sinyal_zamani": max(son_islenen_zaman, gelen_sinyal_zamani)
+            "son_sinyal_zamani": max(son_islenen_zaman, gelen_sinyal_zamani),
+            "son_stadiu_sinyal_zamani": yeni_stadiu_zaman
         }
         set_bulut_verisi(bulut['bekleyenler'], yeni_durum, bulut['kullanici_dilleri'])
 
-        # 4. Bildirimleri Sadece Gerçek Güncellemede Dağıt
         if not ilk_calistirma:
             context.application.create_task(
                 bildirimleri_dagit(
@@ -820,7 +834,7 @@ async def veritabanini_kontrol_et(context: ContextTypes.DEFAULT_TYPE):
                     bulut['bekleyenler'],
                     eklenen_m10,
                     eklenen_m11,
-                    dosya_tarih_degisti,
+                    stadiu_guncellendi_mi,
                     d_tarih,
                     yeni_durum,
                     bulut['kullanici_dilleri']
@@ -864,11 +878,10 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
             f"{no}/rd/{yil}"
         ])
 
-    # 2. TÜM SORGULARI TEK SEFERDE INDEX KULLANARAK ÇEK (Süper Hızlı Bulk Query)
+    # 2. TÜM SORGULARI TEK SEFERDE INDEX KULLANARAK ÇEK
     bulunan_m10, bulunan_m11, bulunan_stadiu, bulunan_eski, bulunan_ozel = {}, {}, {}, {}, {}
 
     if arama_varyasyonlari:
-        # SADECE Madde 10 listesine yeni bir karar eklendiyse bu tabloyu tara!
         if eklenen_m10:
             sm10 = db_anc.kararlar_m10.find_one()
             if sm10:
@@ -877,7 +890,6 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
                     for r in db_anc.kararlar_m10.find({c10: {"$in": arama_varyasyonlari}}):
                         bulunan_m10[dosya_anahtari_normalize(r[c10])] = r
                         
-        # SADECE Madde 11 listesine yeni bir karar eklendiyse bu tabloyu tara!
         if eklenen_m11:
             sm11 = db_anc.kararlar_m11.find_one()
             if sm11:
@@ -886,7 +898,6 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
                     for r in db_anc.kararlar_m11.find({c11: {"$in": arama_varyasyonlari}}):
                         bulunan_m11[dosya_anahtari_normalize(r[c11])] = r
 
-        # Stadiu Dosar Taraması
         ssd = db_anc.stadiu_dosar.find_one()
         if ssd:
             csd = next((c for c in ssd.keys() if 'dosya' in str(c).lower() or 'nr' in str(c).lower()), list(ssd.keys())[0])
@@ -894,7 +905,6 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
                 for r in db_anc.stadiu_dosar.find({csd: {"$in": arama_varyasyonlari}}):
                     bulunan_stadiu[dosya_anahtari_normalize(r[csd])] = r
 
-        # Eski Stadiu Dosar Taraması (Termen değişikliği tespiti için)
         if db_anc.stadiu_dosar_eski.count_documents({}) > 0:
             sse = db_anc.stadiu_dosar_eski.find_one()
             if sse:
@@ -903,7 +913,6 @@ async def bildirimleri_dagit(bot, bekleyenler, eklenen_m10, eklenen_m11, dosya_t
                     for r in db_anc.stadiu_dosar_eski.find({cse: {"$in": arama_varyasyonlari}}):
                         bulunan_eski[dosya_anahtari_normalize(r[cse])] = r
 
-        # Özel Durum (40 Gün) Taraması
         soz = db_anc.ozel_durumlar.find_one()
         if soz:
             coz = next((c for c in soz.keys() if 'dosya' in str(c).lower() or 'nr' in str(c).lower()), None)
