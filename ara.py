@@ -27,7 +27,6 @@ def get_database():
 
 db = get_database()
 
-# --- ESKİ YAVAŞ FONKSİYONLAR SİLİNDİ, YERİNE HIZLI MOTOR EKLENDİ ---
 @st.cache_data(ttl=30, show_spinner=False)
 def pano_istatistiklerini_getir():
     """Tüm veritabanını indirmeden sadece 'distinct' ile milisaniyeler içinde istatistik çeker."""
@@ -42,44 +41,32 @@ def pano_istatistiklerini_getir():
             try:
                 dt_str = match.group(1).replace('_', '.').replace('-', '.')
                 valid_dates.append(pd.to_datetime(dt_str, format='%d.%m.%Y'))
-            except: pass
+            except:
+                pass
     if valid_dates:
         d_tarih = max(valid_dates).strftime('%d.%m.%Y')
 
-    # 2. Son Belgeler ve Max Ordin (324 bin satırı RAM'e almak yerine sadece PDF isimlerini tarar)
-    def son_belgeler_ve_max(koleksiyon_adi):
+    # 2. Son Belgeler
+    def son_belgeleri_getir(koleksiyon_adi):
         belge_isimleri = db[koleksiyon_adi].distinct("Kaynak Belge")
         belge_isimleri = [str(x).strip() for x in belge_isimleri if x and str(x).strip().lower() not in ['nan', 'none', '']]
         
-        if not belge_isimleri: return ["Veri Yok"], {}
-        
-        max_dict = {}
-        for isim in belge_isimleri:
-            yil_match = re.search(r'\b(202\d)\b', isim)
-            no_match = re.search(r'(?:ordin|op|nr)[^\d]*(\d{1,6})', isim, re.IGNORECASE)
-            if not no_match: no_match = re.search(r'(\d{1,6})', isim) # Alternatif yakalama
-
-            if yil_match and no_match:
-                try:
-                    yil = int(yil_match.group(1))
-                    no = int(no_match.group(1))
-                    if yil not in max_dict or no > max_dict[yil]:
-                        max_dict[yil] = no
-                except: pass
+        if not belge_isimleri:
+            return ["Veri Yok"]
 
         def sirala_key(isim):
             tm = re.search(r'(\d{2})[\.\-_](\d{2})[\.\-_](202\d)', str(isim))
-            if tm: return f"{tm.group(3)}{tm.group(2)}{tm.group(1)}" # Tarihe göre YYYYMMDD sıralaması
+            if tm:
+                return f"{tm.group(3)}{tm.group(2)}{tm.group(1)}"
             return "00000000"
             
         sirali_belgeler = sorted(belge_isimleri, key=sirala_key, reverse=True)
-        return sirali_belgeler[:5], max_dict
+        return sirali_belgeler[:5]
 
-    m10_list, max_m10 = son_belgeler_ve_max("kararlar_m10")
-    m11_list, max_m11 = son_belgeler_ve_max("kararlar_m11")
+    m10_list = son_belgeleri_getir("kararlar_m10")
+    m11_list = son_belgeleri_getir("kararlar_m11")
 
-    return d_tarih, m10_list, m11_list, max_m10, max_m11
-# ---------------------------------------------------------------------
+    return d_tarih, m10_list, m11_list
 
 def sutun_degeri_al(row_dict, olasi_isimler):
     for col in row_dict.keys():
@@ -91,7 +78,7 @@ def sutun_degeri_al(row_dict, olasi_isimler):
                     return val
     return ""
 
-dosya_guncelleme_tarihi, m10_belgeler_listesi, m11_belgeler_listesi, max_ordin_m10, max_ordin_m11 = pano_istatistiklerini_getir()
+dosya_guncelleme_tarihi, m10_belgeler_listesi, m11_belgeler_listesi = pano_istatistiklerini_getir()
 
 # =========================================================
 # 🌟 HTML ŞABLONU (Madde 10/11 Sorgulama Aracı)
@@ -454,15 +441,13 @@ with tab1:
                                         st.markdown(f"📅 **Karar Tarihi:** {karar_tarihi}")
                                         st.markdown(f"📂 **Kaynak Belge (Ordin):** {kaynak_belge_adi}")
                                 else:
-                                    is_m10 = bool(re.search(r'art[- ]?10', kaynak_dosya_metni, re.IGNORECASE))
-                                    madde_adi = "Madde 10" if is_m10 else "Madde 11"
-                                    
-                                    if p_numarasi and user_ordin_yil > 0:
-                                        max_pub_ordin = max_ordin_m10.get(user_ordin_yil, 0) if is_m10 else max_ordin_m11.get(user_ordin_yil, 0)
-                                        if max_pub_ordin > 0 and user_ordin_no == max_pub_ordin: st.warning(f"**{p_numarasi}**\n\nDosya numaranız yayımlanan en güncel karar olan **{max_pub_ordin}/{user_ordin_yil}** ile eşleşiyor. Onay verilmemiş olabilir.", icon="⚠️")
-                                        elif max_pub_ordin > 0 and user_ordin_no < max_pub_ordin: st.error(f"**{p_numarasi}**\n\nSistemde yayımlanan son karar **{max_pub_ordin}/{user_ordin_yil}**. Numaranız ({user_ordin_no}) geride kaldığı için dosyanız REDDEDİLMİŞ olabilir.", icon="🚨")
-                                        elif max_pub_ordin > 0 and user_ordin_no > max_pub_ordin: st.info(f"**{p_numarasi}**\n\nSistemde yayımlanan son karar **{max_pub_ordin}/{user_ordin_yil}**. Sizin numaranız ({user_ordin_no}) henüz yayımlanmadı. Büyük ihtimalle OLUMLU sonuçlandı ve listede bekliyor! 🎉", icon="ℹ️")
-                                        else: st.warning(f"**{p_numarasi}**\n\nDosyanız olumlu ancak **{user_ordin_yil}** listeleri henüz yayımlanmadı.", icon="⚠️")
+                                    if p_numarasi:
+                                        st.error(
+                                            f"**{p_numarasi}**\n\n"
+                                            "Dosyanız için bireysel karar numarası atanmış ancak resmi kabul (Ordin) listelerinde yer almamaktadır. "
+                                            "**Muhtemelen RED**, gelecek resmi tebligatı takip ediniz.",
+                                            icon="🚨"
+                                        )
                                     else:
                                         st.error("🔴 Dosyanız henüz resmi Karar (Ordin) listelerinde yayımlanmamıştır.", icon="❌")
                                     
